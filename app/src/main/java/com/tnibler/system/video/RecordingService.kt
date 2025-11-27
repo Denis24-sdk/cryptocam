@@ -85,6 +85,7 @@ class RecordingService : Service(), LifecycleOwner {
     private var interruptedCameraId: String? = null
     private var cameraResumeHandler: Handler? = null
     private var cameraResumeRunnable: Runnable? = null
+    private var cameraUnavailableTime: Long = 0
 
     private var blockAutoStart = false
     private var modeSwitchInProgress = false
@@ -102,18 +103,29 @@ class RecordingService : Service(), LifecycleOwner {
             // 1. Запись была прервана из-за занятости камеры
             // 2. Это та же самая камера, которая была занята
             // 3. У нас есть параметры для записи
+            // 4. Камера была недоступна минимум 3 секунды (чтобы избежать ложного восстановления при переключении режимов)
             if (wasRecordingInterruptedByCameraTaken && interruptedCameraId == cameraId && currentParams != null) {
-                Log.d(TAG, "Camera $cameraId that interrupted us is now available, attempting resume")
+                val timeUnavailable = System.currentTimeMillis() - cameraUnavailableTime
+                val minResumeDelay = 3000L // 3 секунды
 
-                // [FIX] Отменяем предыдущие попытки и запускаем новую
-                cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
-                tryResumeRecording()
+                if (timeUnavailable >= minResumeDelay) {
+                    Log.d(TAG, "Camera $cameraId was unavailable for ${timeUnavailable}ms, attempting resume")
+
+                    // [FIX] Отменяем предыдущие попытки и запускаем новую
+                    cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
+                    tryResumeRecording()
+                } else {
+                    Log.d(TAG, "Camera became available too quickly (${timeUnavailable}ms), likely module switch - not resuming")
+                }
             }
         }
 
         override fun onCameraUnavailable(cameraId: String) {
             super.onCameraUnavailable(cameraId)
             Log.d(TAG, "Camera $cameraId became unavailable")
+
+            // [FIX] Записываем время недоступности камеры
+            cameraUnavailableTime = System.currentTimeMillis()
 
             // [FIX] Останавливаем запись только если это касается текущей камеры
             val currentCameraId = getCurrentCameraId()
