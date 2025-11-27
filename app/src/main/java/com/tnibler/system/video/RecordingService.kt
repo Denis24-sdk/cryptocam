@@ -3,10 +3,12 @@ package com.tnibler.system.video
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -77,6 +79,85 @@ class RecordingService : Service(), LifecycleOwner {
     private var pendingStartIntent: Intent? = null
     private var currentParams: RecordingParams? = null
 
+    // [SIMPLE] Упрощаем логику до минимума
+    private var wasRecordingInterruptedByCameraTaken = false
+    private var interruptedCameraId: String? = null
+    private var cameraResumeHandler: Handler? = null
+    private var cameraResumeRunnable: Runnable? = null
+
+    // [SIMPLE] Получаем доступ к CameraManager
+    private val cameraManager by lazy { getSystemService("camera") as CameraManager }
+
+    // [SIMPLE] Простой слушатель доступности камер
+    private val cameraAvailabilityCallback = object : CameraManager.AvailabilityCallback() {
+        override fun onCameraAvailable(cameraId: String) {
+            super.onCameraAvailable(cameraId)
+            Log.d(TAG, "Camera $cameraId became available")
+
+            // [NO TIMER] Возобновляем сразу, без задержки
+            if (wasRecordingInterruptedByCameraTaken && interruptedCameraId == cameraId && currentParams != null) {
+                Log.d(TAG, "Camera $cameraId was interrupted, resuming immediately")
+
+                // Отменяем предыдущие попытки
+                cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
+
+                // Возобновляем сразу
+                tryResumeRecording()
+            }
+        }
+
+        override fun onCameraUnavailable(cameraId: String) {
+            super.onCameraUnavailable(cameraId)
+            Log.d(TAG, "Camera $cameraId became unavailable")
+
+            // [SIMPLE] Отменяем ожидающие возобновления
+            cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
+
+            // [SIMPLE] Останавливаем запись если она активна
+            if (state.value is State.Recording) {
+                Log.d(TAG, "Stopping recording due to camera unavailability")
+                wasRecordingInterruptedByCameraTaken = true
+                interruptedCameraId = cameraId // [FIX] Запоминаем, какая камера была недоступна
+                stopRecording()
+
+                Toast.makeText(this@RecordingService,
+                    "Recording paused - camera in use by another app",
+                    Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // [SIMPLE] Простой метод попытки возобновления
+    private fun tryResumeRecording() {
+        Log.d(TAG, "tryResumeRecording called")
+
+        if (!wasRecordingInterruptedByCameraTaken || currentParams == null) {
+            Log.d(TAG, "Cannot resume - conditions not met")
+            return
+        }
+
+        try {
+            Log.d(TAG, "Initializing camera for resume")
+            initUseCases()
+
+            // Ждем инициализации и запускаем запись
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (state.value is State.ReadyToRecord) {
+                    Log.d(TAG, "Starting recording after resume")
+                    startRecording()
+                    Toast.makeText(this, "Recording resumed", Toast.LENGTH_SHORT).show()
+                    wasRecordingInterruptedByCameraTaken = false
+                } else {
+                    Log.d(TAG, "Resume failed - not ready to record")
+                }
+            }, 1500)
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to resume recording", e)
+            // Оставляем флаг для следующей попытки
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun vibrateOnStart() {
         if (!sharedPreferences.getBoolean(SettingsFragment.PREF_VIBRATE_ON_START, true)) return
@@ -127,12 +208,12 @@ class RecordingService : Service(), LifecycleOwner {
         }
     }
 
+    // [FIX] 8. Добавляем больше логов для отладки
     override fun onCreate() {
         super.onCreate()
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
         resolution = getVideoResolutionFromPrefs()
 
-        // Запускаем отслеживание ориентации
         if (orientationEventListener.canDetectOrientation()) {
             orientationEventListener.enable()
             Log.d(TAG, "Orientation listener enabled")
@@ -140,15 +221,32 @@ class RecordingService : Service(), LifecycleOwner {
             Log.w(TAG, "Cannot detect orientation")
         }
 
+        try {
+            cameraManager.registerAvailabilityCallback(cameraAvailabilityCallback, Handler(Looper.getMainLooper()))
+            Log.d(TAG, "Camera availability callback registered")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to register camera availability callback", e)
+        }
+
         lifecycleRegistry.currentState = Lifecycle.State.STARTED
         (applicationContext as App).recordingService = this
+        Log.d(TAG, "RecordingService created")
     }
 
+    // [FIX] 7. Упрощаем onDestroy
     override fun onDestroy() {
+        Log.d(TAG, "Service destroyed")
+
+        // Отменяем все ожидающие операции
+        wasRecordingInterruptedByCameraTaken = false
+        cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
+        cameraManager.unregisterAvailabilityCallback(cameraAvailabilityCallback)
+
         updateRecordingStateHandler.removeCallbacksAndMessages(null)
         orientationEventListener.disable()
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         (applicationContext as App).recordingService = null
+
         super.onDestroy()
     }
 
@@ -161,21 +259,20 @@ class RecordingService : Service(), LifecycleOwner {
         return START_REDELIVER_INTENT
     }
 
+    // [FIX] 6. Улучшаем обработку старта записи
     private fun handleStartCommand(intent: Intent) {
-
         foreground()
 
         if (state.value is State.Recording) {
             Log.w(TAG, "Start command received, but recording is already in progress. Ignoring.")
             return
         }
-        if (isStopping) {
-            Log.w(TAG, "Start command received while stopping. Queuing command.")
-            pendingStartIntent = intent
-            return
-        }
 
-        Log.d(TAG, "===> STEP 1: handleStartCommand CALLED")
+        Log.d(TAG, "=== START COMMAND ===")
+
+        // [FIX] Сбрасываем флаги прерывания при новом старте
+        wasRecordingInterruptedByCameraTaken = false
+        cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
 
         val mode = intent.getStringExtra(ApiConstants.EXTRA_MODE) ?: ApiConstants.MODE_DAY
         val resStr = intent.getStringExtra(ApiConstants.EXTRA_RESOLUTION) ?: "FHD"
@@ -205,7 +302,12 @@ class RecordingService : Service(), LifecycleOwner {
         }
         currentParams = RecordingParams(mode, resolution, codec, fps, useUltraWide, oisEnabled, eisEnabled)
         startRecordingAction = true
-        if (cameraProvider == null) initCamera() else initUseCases()
+
+        if (cameraProvider == null) {
+            initCamera()
+        } else {
+            initUseCases()
+        }
     }
 
     private fun isHevcSupported(): Boolean {
@@ -271,12 +373,23 @@ class RecordingService : Service(), LifecycleOwner {
         }
     }
 
+    // [FIX] 4. Модифицируем toggleCamera - отменяем восстановление при ручной смене камеры
     fun toggleCamera() {
         if (state.value is State.Recording) return
+
+        Log.d(TAG, "Manual camera toggle - canceling any pending resume")
+
+        // Отменяем любые ожидающие восстановления
+        wasRecordingInterruptedByCameraTaken = false
+        cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
+
         val newSelectedCamera = state.value.selectedCamera.other()
         _state.value = State.NotReadyToRecord(false, newSelectedCamera, state.value.flashOn)
         if (cameraProvider == null) initCamera() else initUseCases()
     }
+
+
+
 
     fun bindUseCase(useCase: UseCase) {
         cameraProvider?.bindToLifecycle(this, cameraSelector, useCase)
@@ -318,79 +431,138 @@ class RecordingService : Service(), LifecycleOwner {
     @SuppressLint("RestrictedApi")
     fun initUseCases() {
         val localCameraProvider = cameraProvider ?: return
-        localCameraProvider.unbindAll()
-        val params = currentParams ?: return
 
-        // Выбор камеры
-        val customCameraId = sharedPreferences.getString(when (params.mode) {
-            ApiConstants.MODE_DAY -> SettingsFragment.PREF_CAMERA_ID_DAY
-            ApiConstants.MODE_NIGHT -> SettingsFragment.PREF_CAMERA_ID_NIGHT
-            ApiConstants.MODE_FRONT -> SettingsFragment.PREF_CAMERA_ID_FRONT
-            else -> null
-        }, null)?.trim()
-
-        val cameraSelectorBuilder = CameraSelector.Builder()
-        if (!customCameraId.isNullOrBlank()) {
-            cameraSelectorBuilder.addCameraFilter { it.filter { Camera2CameraInfo.from(it).cameraId == customCameraId } }
-        } else if (params.useUltraWide) {
-            cameraSelectorBuilder.addCameraFilter { it.sortedBy { c -> try { Camera2CameraInfo.extractCameraCharacteristics(c)[CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.minOrNull() ?: Float.MAX_VALUE } catch (e: Exception) { Float.MAX_VALUE } } }
-        } else {
-            cameraSelectorBuilder.requireLensFacing(if (params.mode == ApiConstants.MODE_FRONT) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
-        }
-        cameraSelector = cameraSelectorBuilder.build()
-
-        // Освобождаем камеру от других приложений (если root доступен)
-        killCameraProcesses()
-
-        // Определяем кодек
-        val hevcExists = isHevcSupported()
-        val userWantsHevc = params.codec.equals(ApiConstants.CODEC_HEVC, true)
-
-        var targetCodec = if (userWantsHevc && hevcExists) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-
-        val initialBitRate = when {
-            params.resolution.width >= 3840 -> 60_000_000
-            params.resolution.width >= 2560 -> 40_000_000
-            params.resolution.width >= 1920 -> 25_000_000
-            else -> 15_000_000
-        }
-
-        Log.d(TAG, "Attempting init with codec: $targetCodec (UserWants=$userWantsHevc, Hardware=$hevcExists)")
-
-        // Попытка запуска с Fallback
         try {
-            setupVideoCapture(localCameraProvider, targetCodec, initialBitRate)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to setup video capture with codec $targetCodec", e)
+            localCameraProvider.unbindAll()
+            val params = currentParams ?: return
 
-            // Проверяем, связана ли ошибка с занятой камерой
-            val isCameraBusy = e.message?.contains("camera", ignoreCase = true) == true ||
-                              e.message?.contains("busy", ignoreCase = true) == true ||
-                              e.cause?.message?.contains("camera", ignoreCase = true) == true
+            Log.d(TAG, "Initializing use cases for mode: ${params.mode}, resolution: ${params.resolution}")
 
-            if (isCameraBusy && !isDeviceRooted()) {
-                Log.w(TAG, "Camera appears to be busy by another app. Showing user message.")
-                Toast.makeText(this, "Camera is in use by another app. Please close other camera apps and try again.", Toast.LENGTH_LONG).show()
-                // Повторяем попытку через 3 секунды
-                Handler(Looper.getMainLooper()).postDelayed({
-                    if (currentParams != null) {
-                        Log.d(TAG, "Retrying camera initialization after camera busy error")
-                        initUseCases()
+            // Выбор камеры
+            val customCameraId = sharedPreferences.getString(when (params.mode) {
+                ApiConstants.MODE_DAY -> SettingsFragment.PREF_CAMERA_ID_DAY
+                ApiConstants.MODE_NIGHT -> SettingsFragment.PREF_CAMERA_ID_NIGHT
+                ApiConstants.MODE_FRONT -> SettingsFragment.PREF_CAMERA_ID_FRONT
+                else -> null
+            }, null)?.trim()
+
+            val cameraSelectorBuilder = CameraSelector.Builder()
+            if (!customCameraId.isNullOrBlank()) {
+                cameraSelectorBuilder.addCameraFilter { it.filter { Camera2CameraInfo.from(it).cameraId == customCameraId } }
+                Log.d(TAG, "Using custom camera ID: $customCameraId")
+            } else if (params.useUltraWide) {
+                cameraSelectorBuilder.addCameraFilter { it.sortedBy { c ->
+                    try {
+                        Camera2CameraInfo.extractCameraCharacteristics(c)[CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.minOrNull() ?: Float.MAX_VALUE
+                    } catch (e: Exception) {
+                        Float.MAX_VALUE
                     }
-                }, 3000)
-                return
+                } }
+                Log.d(TAG, "Using ultra-wide camera selection")
+            } else {
+                cameraSelectorBuilder.requireLensFacing(if (params.mode == ApiConstants.MODE_FRONT) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
+                Log.d(TAG, "Using standard camera selection for ${if (params.mode == ApiConstants.MODE_FRONT) "front" else "back"}")
+            }
+            cameraSelector = cameraSelectorBuilder.build()
+
+            // Освобождаем камеру от других приложений (если root доступен)
+            killCameraProcesses()
+
+            // Определяем кодек
+            val hevcExists = isHevcSupported()
+            val userWantsHevc = params.codec.equals(ApiConstants.CODEC_HEVC, true)
+
+            var targetCodec = if (userWantsHevc && hevcExists) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+
+            val initialBitRate = when {
+                params.resolution.width >= 3840 -> 60_000_000
+                params.resolution.width >= 2560 -> 40_000_000
+                params.resolution.width >= 1920 -> 25_000_000
+                else -> 15_000_000
             }
 
-            if (targetCodec == MediaFormat.MIMETYPE_VIDEO_HEVC) {
-                Log.w(TAG, "Fallback: Trying AVC because HEVC failed.")
-                try {
-                    setupVideoCapture(localCameraProvider, MediaFormat.MIMETYPE_VIDEO_AVC, initialBitRate)
-                } catch (retryE: Exception) {
-                    Log.e(TAG, "Fatal: Failed to setup video capture even with AVC", retryE)
-                    if (!isDeviceRooted()) {
+            Log.d(TAG, "Attempting init with codec: $targetCodec (UserWants=$userWantsHevc, Hardware=$hevcExists), Bitrate: $initialBitRate")
+
+            // Попытка запуска с Fallback
+            try {
+                setupVideoCapture(localCameraProvider, targetCodec, initialBitRate)
+
+                // [FIX] Успешная инициализация - сбрасываем флаг прерывания
+                if (wasRecordingInterruptedByCameraTaken) {
+                    Log.d(TAG, "Camera initialized successfully after interruption, resetting interruption flag")
+                    wasRecordingInterruptedByCameraTaken = false
+                }
+
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to setup video capture with codec $targetCodec", e)
+
+                // [FIX] Улучшенная проверка занятости камеры
+                val isCameraBusy = e.message?.contains("camera", ignoreCase = true) == true ||
+                        e.message?.contains("busy", ignoreCase = true) == true ||
+                        e.message?.contains("max", ignoreCase = true) == true || // "max cameras in use"
+                        e.cause?.message?.contains("camera", ignoreCase = true) == true ||
+                        e.cause?.message?.contains("busy", ignoreCase = true) == true
+
+                if (isCameraBusy && !isDeviceRooted()) {
+                    Log.w(TAG, "Camera appears to be busy by another app.")
+
+                    // [FIX] При восстановлении после прерывания не показываем Toast и не повторяем попытки
+                    if (wasRecordingInterruptedByCameraTaken) {
+                        Log.d(TAG, "Camera still busy during resume attempt - will retry when camera becomes available again")
+                        // Не сбрасываем флаг, оставляем для следующей попытки когда камера станет доступной
+                        return
+                    }
+
+                    // [FIX] Для обычной инициализации показываем сообщение и устанавливаем флаг
+                    Toast.makeText(this, "Camera is in use by another app. Please close other camera apps and try again.", Toast.LENGTH_LONG).show()
+
+                    // [FIX] Устанавливаем флаг если запись была прервана из-за занятой камеры
+                    if (state.value is State.Recording) {
+                        wasRecordingInterruptedByCameraTaken = true
+                        Log.d(TAG, "Recording was interrupted by camera being taken. Flag set.")
+                    }
+
+                    return
+                }
+
+                // [FIX] Fallback на AVC если HEVC не работает
+                if (targetCodec == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                    Log.w(TAG, "Fallback: Trying AVC because HEVC failed.")
+                    try {
+                        setupVideoCapture(localCameraProvider, MediaFormat.MIMETYPE_VIDEO_AVC, initialBitRate)
+
+                        // [FIX] Сбрасываем флаг прерывания при успешном fallback
+                        if (wasRecordingInterruptedByCameraTaken) {
+                            wasRecordingInterruptedByCameraTaken = false
+                        }
+
+                    } catch (retryE: Exception) {
+                        Log.e(TAG, "Fatal: Failed to setup video capture even with AVC", retryE)
+
+                        // [FIX] Если это было восстановление после прерывания - сохраняем флаг для следующей попытки
+                        if (wasRecordingInterruptedByCameraTaken) {
+                            Log.w(TAG, "Resume attempt failed, keeping interruption flag for retry")
+                            // Флаг остается установленным для следующей попытки когда камера станет доступной
+                        } else if (!isDeviceRooted()) {
+                            // Показываем ошибку только если это не автоматическое восстановление
+                            Toast.makeText(this, "Failed to access camera. Please ensure no other app is using it.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } else {
+                    // [FIX] Обработка ошибок для AVC
+                    if (wasRecordingInterruptedByCameraTaken) {
+                        Log.w(TAG, "AVC initialization failed during resume, keeping interruption flag")
+                    } else if (!isDeviceRooted()) {
                         Toast.makeText(this, "Failed to access camera. Please ensure no other app is using it.", Toast.LENGTH_LONG).show()
                     }
                 }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error in initUseCases", e)
+
+            // [FIX] Сохраняем флаг прерывания для повторной попытки
+            if (wasRecordingInterruptedByCameraTaken) {
+                Log.w(TAG, "Unexpected error during resume, keeping interruption flag")
             }
         }
     }
