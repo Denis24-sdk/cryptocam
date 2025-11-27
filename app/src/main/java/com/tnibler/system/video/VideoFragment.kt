@@ -27,6 +27,8 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceManager
+import com.tnibler.system.ApiConstants
+import com.tnibler.system.MainActivity
 import com.tnibler.system.Orientation
 import com.tnibler.system.R
 import com.tnibler.system.SelectedCamera
@@ -40,6 +42,23 @@ class VideoFragment : Fragment() {
     private var preview: Preview? = null
     private var binding: VideoScreenBinding? = null
     private val sharedPreferences by lazy { PreferenceManager.getDefaultSharedPreferences(requireContext()) }
+
+    // [FIX] Добавляем переменные для параметров съемки
+    private var currentMode: String = ApiConstants.MODE_DAY
+    private var currentResolution: String = "FHD"
+    private var currentCodec: String = ApiConstants.CODEC_AVC
+
+    // [FIX] Создаем intent с явным указанием компонента
+    private val intent by lazy {
+        Intent(requireContext(), RecordingService::class.java).apply {
+            action = ApiConstants.ACTION_START
+            putExtra(ApiConstants.EXTRA_MODE, currentMode)
+            putExtra(ApiConstants.EXTRA_RESOLUTION, currentResolution)
+            putExtra(ApiConstants.EXTRA_CODEC, currentCodec)
+            // Явно устанавливаем компонент
+            component = ComponentName(requireContext(), RecordingService::class.java)
+        }
+    }
 
     var service: RecordingService? = null
         private set
@@ -78,6 +97,14 @@ class VideoFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         binding = VideoScreenBinding.bind(view)
         val binding = binding!!
+
+        // [FIX] Получаем параметры из аргументов (если переданы)
+        arguments?.let { bundle ->
+            currentMode = bundle.getString(ARG_MODE, ApiConstants.MODE_DAY)
+            currentResolution = bundle.getString(ARG_RESOLUTION, "FHD")
+            currentCodec = bundle.getString(ARG_CODEC, ApiConstants.CODEC_AVC)
+        }
+
         if (!allPermissionsGranted(requireContext())) {
             registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
                 if (allPermissionsGranted(requireContext())) {
@@ -107,6 +134,27 @@ class VideoFragment : Fragment() {
             }
             btnSettings.setOnClickListener { backstack.goTo(SettingsKey()) }
 
+            // [FIX] Добавляем кнопки для смены режима
+            // Пример кнопок для разных режимов (добавьте их в ваш layout)
+            /*
+            btnModeDay.setOnClickListener { switchMode(ApiConstants.MODE_DAY) }
+            btnModeNight.setOnClickListener { switchMode(ApiConstants.MODE_NIGHT) }
+            btnModeFront.setOnClickListener { switchMode(ApiConstants.MODE_FRONT) }
+            */
+        }
+    }
+
+    // [FIX] Метод для смены режима без старта записи
+    private fun switchMode(newMode: String) {
+        Log.d(TAG, "Switching mode to: $newMode")
+
+        val currentService = service
+        if (currentService != null) {
+            // Используем метод сервиса, если он доступен
+            currentService.switchMode(newMode, currentResolution, currentCodec)
+        } else {
+            // Иначе используем метод Activity
+            (requireActivity() as MainActivity).switchMode(newMode, currentResolution, currentCodec)
         }
     }
 
@@ -115,7 +163,17 @@ class VideoFragment : Fragment() {
         Log.d(TAG, "onResume")
         if (service == null) {
             Log.d(TAG, "Starting and binding Recording service")
-            val intent = Intent(requireContext(), RecordingService::class.java)
+
+            // [FIX] Запускаем сервис без автоматического старта записи
+            val intent = Intent(requireContext(), RecordingService::class.java).apply {
+                action = ApiConstants.ACTION_START
+                putExtra(ApiConstants.EXTRA_MODE, currentMode)
+                putExtra(ApiConstants.EXTRA_RESOLUTION, currentResolution)
+                putExtra(ApiConstants.EXTRA_CODEC, currentCodec)
+                putExtra(ApiConstants.EXTRA_SHOULD_START_RECORDING, false)
+                putExtra("is_mode_switch", true)
+            }
+
             requireContext().startService(intent)
             requireContext().bindService(intent, connection, Context.BIND_ABOVE_CLIENT)
         } else {
@@ -282,8 +340,24 @@ class VideoFragment : Fragment() {
                     arrayOf()
                 }
 
+        // [FIX] Добавляем константы для аргументов
+        private const val ARG_MODE = "mode"
+        private const val ARG_RESOLUTION = "resolution"
+        private const val ARG_CODEC = "codec"
+
         fun allPermissionsGranted(context: Context) = REQUIRED_PERMISSIONS.all {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+
+        // [FIX] Функция для создания фрагмента с параметрами
+        fun newInstance(mode: String = ApiConstants.MODE_DAY, resolution: String = "FHD", codec: String = ApiConstants.CODEC_AVC): VideoFragment {
+            return VideoFragment().apply {
+                arguments = Bundle().apply {
+                    putString(ARG_MODE, mode)
+                    putString(ARG_RESOLUTION, resolution)
+                    putString(ARG_CODEC, codec)
+                }
+            }
         }
     }
 }

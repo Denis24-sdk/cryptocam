@@ -1,6 +1,7 @@
 package com.tnibler.system
 
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Build
@@ -35,6 +36,7 @@ import com.zhuinden.simplestackextensions.servicesktx.lookup
 import androidx.core.net.toUri
 import com.tnibler.system.R
 import com.tnibler.system.databinding.ActivityMainBinding
+import com.tnibler.system.video.RecordingService
 
 @SuppressLint("RestrictedApi")
 @ExperimentalCameraFilter
@@ -92,6 +94,29 @@ class MainActivity : AppCompatActivity(), SimpleStateChanger.NavigationHandler {
             backstack.setHistory(initialHistory, StateChange.REPLACE)
         }
     }
+
+    fun switchMode(newMode: String, resolution: String = "FHD", codec: String = ApiConstants.CODEC_AVC) {
+        Log.d(TAG, "Switching mode to: $newMode without starting recording")
+
+        // [FIX] Используем новый метод сервиса для смены режима
+        val recordingService = (application as App).recordingService
+        if (recordingService != null) {
+            recordingService.switchMode(newMode, resolution, codec)
+        } else {
+            // Если сервис не запущен, запускаем обычным способом
+            val intent = Intent(this, RecordingService::class.java).apply {
+                action = ApiConstants.ACTION_START
+                putExtra(ApiConstants.EXTRA_MODE, newMode)
+                putExtra(ApiConstants.EXTRA_RESOLUTION, resolution)
+                putExtra(ApiConstants.EXTRA_CODEC, codec)
+                putExtra(ApiConstants.EXTRA_SHOULD_START_RECORDING, false)
+                putExtra("is_mode_switch", true)
+            }
+            startService(intent)
+        }
+    }
+
+
 
     override fun onNavigationEvent(stateChange: StateChange) {
         fragmentStateChanger.handleStateChange(stateChange)

@@ -21,4 +21,6 @@ object ApiConstants {
 
     const val CODEC_HEVC = "HEVC"
     const val CODEC_AVC = "AVC"
+
+    const val EXTRA_SHOULD_START_RECORDING = "should_start_recording"
 }

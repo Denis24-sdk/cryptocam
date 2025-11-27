@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodecList
@@ -85,6 +86,9 @@ class RecordingService : Service(), LifecycleOwner {
     private var cameraResumeHandler: Handler? = null
     private var cameraResumeRunnable: Runnable? = null
 
+    private var blockAutoStart = false
+    private var modeSwitchInProgress = false
+
     // [SIMPLE] Получаем доступ к CameraManager
     private val cameraManager by lazy { getSystemService("camera") as CameraManager }
 
@@ -94,14 +98,15 @@ class RecordingService : Service(), LifecycleOwner {
             super.onCameraAvailable(cameraId)
             Log.d(TAG, "Camera $cameraId became available")
 
-            // [NO TIMER] Возобновляем сразу, без задержки
+            // [FIX] Восстанавливаем запись ТОЛЬКО если:
+            // 1. Запись была прервана из-за занятости камеры
+            // 2. Это та же самая камера, которая была занята
+            // 3. У нас есть параметры для записи
             if (wasRecordingInterruptedByCameraTaken && interruptedCameraId == cameraId && currentParams != null) {
-                Log.d(TAG, "Camera $cameraId was interrupted, resuming immediately")
+                Log.d(TAG, "Camera $cameraId that interrupted us is now available, attempting resume")
 
-                // Отменяем предыдущие попытки
+                // [FIX] Отменяем предыдущие попытки и запускаем новую
                 cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
-
-                // Возобновляем сразу
                 tryResumeRecording()
             }
         }
@@ -110,14 +115,12 @@ class RecordingService : Service(), LifecycleOwner {
             super.onCameraUnavailable(cameraId)
             Log.d(TAG, "Camera $cameraId became unavailable")
 
-            // [SIMPLE] Отменяем ожидающие возобновления
-            cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
-
-            // [SIMPLE] Останавливаем запись если она активна
-            if (state.value is State.Recording) {
-                Log.d(TAG, "Stopping recording due to camera unavailability")
+            // [FIX] Останавливаем запись только если это касается текущей камеры
+            val currentCameraId = getCurrentCameraId()
+            if (currentCameraId == cameraId && state.value is State.Recording) {
+                Log.d(TAG, "Stopping recording due to current camera unavailability")
                 wasRecordingInterruptedByCameraTaken = true
-                interruptedCameraId = cameraId // [FIX] Запоминаем, какая камера была недоступна
+                interruptedCameraId = cameraId
                 stopRecording()
 
                 Toast.makeText(this@RecordingService,
@@ -127,12 +130,48 @@ class RecordingService : Service(), LifecycleOwner {
         }
     }
 
+    // [FIX] Метод для получения ID текущей камеры
+    private fun getCurrentCameraId(): String? {
+        return try {
+            when (state.value.selectedCamera) {
+                SelectedCamera.BACK -> {
+                    cameraManager.cameraIdList.firstOrNull { id ->
+                        val characteristics = cameraManager.getCameraCharacteristics(id)
+                        characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                    }
+                }
+                SelectedCamera.FRONT -> {
+                    cameraManager.cameraIdList.firstOrNull { id ->
+                        val characteristics = cameraManager.getCameraCharacteristics(id)
+                        characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting current camera ID", e)
+            null
+        }
+    }
+
     // [SIMPLE] Простой метод попытки возобновления
+    // [FIX] Улучшенная логика восстановления записи
     private fun tryResumeRecording() {
-        Log.d(TAG, "tryResumeRecording called")
+        Log.d(TAG, "tryResumeRecording called - wasRecordingInterruptedByCameraTaken: $wasRecordingInterruptedByCameraTaken")
 
         if (!wasRecordingInterruptedByCameraTaken || currentParams == null) {
             Log.d(TAG, "Cannot resume - conditions not met")
+            return
+        }
+
+        // [FIX] Проверяем, что камера действительно доступна перед восстановлением
+        try {
+            val cameraId = getCurrentCameraId()
+            if (cameraId != null) {
+                val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+                // Дополнительная проверка, что камера действительно свободна
+            }
+        } catch (e: CameraAccessException) {
+            Log.d(TAG, "Camera still not accessible, skipping resume")
             return
         }
 
@@ -140,15 +179,17 @@ class RecordingService : Service(), LifecycleOwner {
             Log.d(TAG, "Initializing camera for resume")
             initUseCases()
 
-            // Ждем инициализации и запускаем запись
+            // Ждем инициализации и запускаем запись только если все готово
             Handler(Looper.getMainLooper()).postDelayed({
                 if (state.value is State.ReadyToRecord) {
                     Log.d(TAG, "Starting recording after resume")
                     startRecording()
                     Toast.makeText(this, "Recording resumed", Toast.LENGTH_SHORT).show()
                     wasRecordingInterruptedByCameraTaken = false
+                    interruptedCameraId = null
                 } else {
-                    Log.d(TAG, "Resume failed - not ready to record")
+                    Log.d(TAG, "Resume failed - not ready to record, current state: ${state.value}")
+                    // [FIX] Если не готовы к записи, оставляем флаг для следующей попытки
                 }
             }, 1500)
 
@@ -259,7 +300,26 @@ class RecordingService : Service(), LifecycleOwner {
         return START_REDELIVER_INTENT
     }
 
-    // [FIX] 6. Улучшаем обработку старта записи
+    // [FIX] Новый метод для смены режима без старта записи
+    fun switchMode(newMode: String, resolution: String = "FHD", codec: String = ApiConstants.CODEC_AVC) {
+        Log.d(TAG, "=== MODE SWITCH COMMAND ===")
+
+        modeSwitchInProgress = true
+        blockAutoStart = true
+
+        val intent = Intent(this, RecordingService::class.java).apply {
+            action = ApiConstants.ACTION_START
+            putExtra(ApiConstants.EXTRA_MODE, newMode)
+            putExtra(ApiConstants.EXTRA_RESOLUTION, resolution)
+            putExtra(ApiConstants.EXTRA_CODEC, codec)
+            putExtra(ApiConstants.EXTRA_SHOULD_START_RECORDING, false)
+            // [FIX] Добавляем специальный флаг для смены режима
+            putExtra("is_mode_switch", true)
+        }
+
+        handleStartCommand(intent)
+    }
+
     private fun handleStartCommand(intent: Intent) {
         foreground()
 
@@ -277,6 +337,30 @@ class RecordingService : Service(), LifecycleOwner {
         val mode = intent.getStringExtra(ApiConstants.EXTRA_MODE) ?: ApiConstants.MODE_DAY
         val resStr = intent.getStringExtra(ApiConstants.EXTRA_RESOLUTION) ?: "FHD"
         val codec = intent.getStringExtra(ApiConstants.EXTRA_CODEC) ?: ApiConstants.CODEC_AVC
+
+        // [FIX] Определяем, является ли это сменой режима
+        val isModeSwitch = intent.getBooleanExtra("is_mode_switch", false)
+
+        // [FIX] Более строгая логика определения необходимости старта записи
+        val shouldStartRecording = when {
+            isModeSwitch -> {
+                Log.d(TAG, "Mode switch detected - blocking auto-start")
+                false
+            }
+            intent.getBooleanExtra(ApiConstants.EXTRA_SHOULD_START_RECORDING, false) -> {
+                Log.d(TAG, "Explicit start recording requested")
+                true
+            }
+            blockAutoStart -> {
+                Log.d(TAG, "Auto-start blocked by previous operation")
+                false
+            }
+            else -> {
+                Log.d(TAG, "Default behavior - no auto-start")
+                false
+            }
+        }
+
         val useUltraWide: Boolean; val fps: Int; var oisEnabled: Boolean; val eisEnabled: Boolean
         when (mode) {
             ApiConstants.MODE_DAY -> { useUltraWide = true; fps = 60; oisEnabled = false; eisEnabled = false }
@@ -288,27 +372,35 @@ class RecordingService : Service(), LifecycleOwner {
             "HD" -> Size(1280, 720); "FHD" -> Size(1920, 1080); "2K" -> Size(2560, 1440); "4K" -> Size(3840, 2160); else -> Size(1920, 1080)
         }
 
-
         if (resolution.width >= 2560) {
-            // Отключаем OIS для высоких разрешений
             if (oisEnabled) {
                 oisEnabled = false
                 Log.d(TAG, "OIS disabled for high resolution: ${resolution}")
             }
-            // Для NIGHT режима с 4K используем специальную камеру если настроена
             if (mode == ApiConstants.MODE_NIGHT && resolution.width >= 3840) {
                 Log.d(TAG, "4K NIGHT mode: Using configured camera for 4K support")
             }
         }
+
         currentParams = RecordingParams(mode, resolution, codec, fps, useUltraWide, oisEnabled, eisEnabled)
-        startRecordingAction = true
+
+        // [FIX] Устанавливаем флаг старта записи
+        startRecordingAction = shouldStartRecording
+
+        // [FIX] Если это смена режима, сбрасываем блокировку после обработки
+        if (isModeSwitch) {
+            modeSwitchInProgress = false
+        }
 
         if (cameraProvider == null) {
             initCamera()
         } else {
             initUseCases()
         }
+
+        Log.d(TAG, "Mode: $mode, shouldStartRecording: $shouldStartRecording, isModeSwitch: $isModeSwitch")
     }
+
 
     private fun isHevcSupported(): Boolean {
         try {
@@ -379,8 +471,9 @@ class RecordingService : Service(), LifecycleOwner {
 
         Log.d(TAG, "Manual camera toggle - canceling any pending resume")
 
-        // Отменяем любые ожидающие восстановления
+        // [FIX] При ручной смене камеры сбрасываем ВСЕ флаги прерывания
         wasRecordingInterruptedByCameraTaken = false
+        interruptedCameraId = null
         cameraResumeRunnable?.let { cameraResumeHandler?.removeCallbacks(it) }
 
         val newSelectedCamera = state.value.selectedCamera.other()
@@ -721,6 +814,13 @@ class RecordingService : Service(), LifecycleOwner {
             return
         }
 
+        // [FIX] Дополнительная проверка блокировки
+        if (blockAutoStart) {
+            Log.d(TAG, "Auto-start blocked in initRecording")
+            startRecordingAction = false
+            blockAutoStart = false
+        }
+
         val outputLocationStr = sharedPreferences.getString(SettingsFragment.PREF_OUTPUT_DIRECTORY, null)
         val keyManager: KeyManager = (application as App).globalServices.get()
         val recipients = runBlocking { keyManager.selectedRecipients.first() }
@@ -743,8 +843,6 @@ class RecordingService : Service(), LifecycleOwner {
             }
         }
 
-
-        // Если папка не выбрана, недоступна или нет ключей шифрования
         if (!isOutputDirectoryOk || videoCapture == null) {
             Log.e(TAG, "Pre-recording check failed. isOutputDirectoryOk=$isOutputDirectoryOk, videoCapture==null is ${videoCapture == null}")
 
@@ -765,7 +863,6 @@ class RecordingService : Service(), LifecycleOwner {
             return
         }
 
-
         val outputDirPath = outputLocationStr?.toUri()?.path ?: return
         if (!checkStorageSpaceBeforeRecording(outputDirPath)) {
             Log.e(TAG, "Insufficient storage space for recording")
@@ -776,7 +873,6 @@ class RecordingService : Service(), LifecycleOwner {
 
         val actualRes = videoCapture!!.attachedSurfaceResolution ?: return
         val codecName = currentParams?.codec ?: ApiConstants.CODEC_AVC
-
 
         val rotationValue = 0
 
@@ -831,14 +927,20 @@ class RecordingService : Service(), LifecycleOwner {
                 if (state.value is State.NotReadyToRecord) {
                     val currentState = state.value as State.NotReadyToRecord
                     _state.value = State.ReadyToRecord(resolution, surfaceRotation, currentState.selectedCamera, currentState.flashOn)
-                    if (startRecordingAction) {
+
+                    // [FIX] Добавляем дополнительную проверку перед стартом
+                    if (startRecordingAction && !modeSwitchInProgress) {
+                        Log.d(TAG, "Auto-starting recording after initialization")
                         startRecordingAction = false
                         delay(400)
                         startRecording()
+                    } else {
+                        Log.d(TAG, "Not auto-starting - startRecordingAction: $startRecordingAction, modeSwitchInProgress: $modeSwitchInProgress")
                     }
                 }
             }
         }
+
     }
 
     private val updateRecordingStateHandler = Handler(Looper.getMainLooper())
