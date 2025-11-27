@@ -77,6 +77,13 @@ class RecordingService : Service(), LifecycleOwner {
     private var pendingStartIntent: Intent? = null
     private var currentParams: RecordingParams? = null
 
+    // [IRONCLAD] Камера защита - поля для защиты
+    private var cameraProtectionWatchdog: Handler? = null
+    private var cameraProtectionRunnable: Runnable? = null
+    private var isCameraProtectionActive = false
+    private var lastCameraCheckTime = 0L
+    private var cameraProtectionFailures = 0
+
     @SuppressLint("MissingPermission")
     private fun vibrateOnStart() {
         if (!sharedPreferences.getBoolean(SettingsFragment.PREF_VIBRATE_ON_START, true)) return
@@ -248,6 +255,9 @@ class RecordingService : Service(), LifecycleOwner {
             updateRecordingStateHandler.post(updateRecordingStateRunnable)
             val currentState = state.value as State.ReadyToRecord
             _state.value = State.Recording(currentState.resolution, currentState.surfaceRotation, Duration.ZERO, currentState.selectedCamera, currentState.flashOn)
+
+            // [IRONCLAD] Запускаем защиту камеры при начале записи
+            startCameraProtection()
         }
     }
 
@@ -258,6 +268,9 @@ class RecordingService : Service(), LifecycleOwner {
             vibrationCounter = 0
             val currentState = state.value as State.Recording
             _state.value = State.ReadyToRecord(currentState.resolution, currentState.surfaceRotation, currentState.selectedCamera, currentState.flashOn)
+
+            // [IRONCLAD] Останавливаем защиту камеры при окончании записи
+            stopCameraProtection()
         }
     }
 
@@ -752,6 +765,154 @@ class RecordingService : Service(), LifecycleOwner {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to kill camera processes", e)
         }
+    }
+
+    // [IRONCLAD] Железная защита камеры - методы
+    private fun startCameraProtection() {
+        if (isCameraProtectionActive) {
+            Log.d(TAG, "Camera protection already active")
+            return
+        }
+
+        Log.i(TAG, "[IRONCLAD] Starting camera protection during recording")
+
+        isCameraProtectionActive = true
+        cameraProtectionFailures = 0
+        lastCameraCheckTime = System.currentTimeMillis()
+
+        cameraProtectionWatchdog = Handler(Looper.getMainLooper())
+        cameraProtectionRunnable = object : Runnable {
+            override fun run() {
+                if (!isCameraProtectionActive) return
+
+                checkAndProtectCamera()
+
+                // Повторяем проверку каждые 2 секунды
+                cameraProtectionWatchdog?.postDelayed(this, 2000)
+            }
+        }
+
+        // Запускаем первую проверку через 1 секунду
+        cameraProtectionWatchdog?.postDelayed(cameraProtectionRunnable!!, 1000)
+    }
+
+    private fun stopCameraProtection() {
+        if (!isCameraProtectionActive) return
+
+        Log.i(TAG, "[IRONCLAD] Stopping camera protection")
+
+        isCameraProtectionActive = false
+        cameraProtectionWatchdog?.removeCallbacks(cameraProtectionRunnable!!)
+        cameraProtectionWatchdog = null
+        cameraProtectionRunnable = null
+    }
+
+    private fun checkAndProtectCamera() {
+        if (!isCameraProtectionActive || state.value !is State.Recording) {
+            Log.d(TAG, "[IRONCLAD] Camera protection check skipped - not recording")
+            return
+        }
+
+        val currentTime = System.currentTimeMillis()
+        lastCameraCheckTime = currentTime
+
+        try {
+            // Проверяем, что камера все еще доступна нашему приложению
+            val cameraInfo = camera?.cameraInfo
+            if (cameraInfo == null) {
+                Log.w(TAG, "[IRONCLAD] Camera info is null - camera may be taken!")
+                handleCameraTaken()
+                return
+            }
+
+            // Проверяем состояние камеры через Camera2 API
+            val cameraId = getCurrentCameraId()
+            if (cameraId != null) {
+                try {
+                    val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+                    // Дополнительные проверки состояния камеры
+                    val isCameraAvailable = characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) != null
+
+                    if (!isCameraAvailable) {
+                        Log.w(TAG, "[IRONCLAD] Camera characteristics unavailable - camera may be taken!")
+                        handleCameraTaken()
+                        return
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "[IRONCLAD] Failed to get camera characteristics - camera may be taken!", e)
+                    handleCameraTaken()
+                    return
+                }
+            }
+
+            // Проверяем, что VideoCapture все еще активен
+            if (videoCapture?.attachedSurfaceResolution == null) {
+                Log.w(TAG, "[IRONCLAD] VideoCapture surface is null - camera may be taken!")
+                handleCameraTaken()
+                return
+            }
+
+            // Если все проверки пройдены - камера под нашим контролем
+            if (cameraProtectionFailures > 0) {
+                Log.i(TAG, "[IRONCLAD] Camera protection restored - failures reset to 0")
+                cameraProtectionFailures = 0
+            }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "[IRONCLAD] Error during camera protection check", e)
+            cameraProtectionFailures++
+            if (cameraProtectionFailures >= 3) {
+                Log.e(TAG, "[IRONCLAD] Too many protection failures - assuming camera taken")
+                handleCameraTaken()
+            }
+        }
+    }
+
+    private fun handleCameraTaken() {
+        Log.e(TAG, "[IRONCLAD] Camera appears to be taken by another app! Activating countermeasures")
+
+        cameraProtectionFailures++
+
+        // Немедленно убиваем конкурирующие процессы камеры
+        killCameraProcesses()
+
+        // Ждем немного и пытаемся восстановить доступ
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (isCameraProtectionActive && state.value is State.Recording) {
+                Log.i(TAG, "[IRONCLAD] Attempting to reclaim camera after process kill")
+
+                // Пытаемся переинициализировать камеру
+                try {
+                    if (cameraProvider != null) {
+                        initUseCases()
+                    } else {
+                        initCamera()
+                    }
+
+                    // Если восстановление удалось - сбрасываем счетчик неудач
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        if (camera?.cameraInfo != null && videoCapture?.attachedSurfaceResolution != null) {
+                            Log.i(TAG, "[IRONCLAD] Camera successfully reclaimed!")
+                            cameraProtectionFailures = 0
+                            Toast.makeText(this, "Camera access restored", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Log.w(TAG, "[IRONCLAD] Camera reclaim attempt failed")
+                            if (cameraProtectionFailures >= 5) {
+                                Log.e(TAG, "[IRONCLAD] Multiple reclaim attempts failed - stopping recording")
+                                Toast.makeText(this, "Camera lost - stopping recording", Toast.LENGTH_LONG).show()
+                                stopRecording()
+                            }
+                        }
+                    }, 2000)
+
+                } catch (e: Exception) {
+                    Log.e(TAG, "[IRONCLAD] Failed to reclaim camera", e)
+                    if (cameraProtectionFailures >= 5) {
+                        stopRecording()
+                    }
+                }
+            }
+        }, 1500)
     }
 
     // Storage space management
