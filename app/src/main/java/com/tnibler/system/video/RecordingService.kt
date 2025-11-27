@@ -154,6 +154,8 @@ class RecordingService : Service(), LifecycleOwner {
     override fun onDestroy() {
         updateRecordingStateHandler.removeCallbacksAndMessages(null)
         orientationEventListener.disable()
+        // [IRONCLAD] Останавливаем защиту камеры при уничтожении сервиса
+        stopCameraProtection()
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         (applicationContext as App).recordingService = null
         super.onDestroy()
@@ -825,29 +827,23 @@ class RecordingService : Service(), LifecycleOwner {
                 return
             }
 
-            // Проверяем состояние камеры через Camera2 API
-            val cameraId = getCurrentCameraId()
-            if (cameraId != null) {
-                try {
-                    val characteristics = cameraManager.getCameraCharacteristics(cameraId)
-                    // Дополнительные проверки состояния камеры
-                    val isCameraAvailable = characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) != null
-
-                    if (!isCameraAvailable) {
-                        Log.w(TAG, "[IRONCLAD] Camera characteristics unavailable - camera may be taken!")
-                        handleCameraTaken()
-                        return
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "[IRONCLAD] Failed to get camera characteristics - camera may be taken!", e)
-                    handleCameraTaken()
-                    return
-                }
+            // Проверяем, что VideoCapture все еще активен
+            // Используем альтернативный способ проверки без attachedSurfaceResolution
+            if (videoCapture == null) {
+                Log.w(TAG, "[IRONCLAD] VideoCapture is null - camera may be taken!")
+                handleCameraTaken()
+                return
             }
 
-            // Проверяем, что VideoCapture все еще активен
-            if (videoCapture?.attachedSurfaceResolution == null) {
-                Log.w(TAG, "[IRONCLAD] VideoCapture surface is null - camera may be taken!")
+            // Проверяем состояние камеры через Camera2 API (упрощенная версия)
+            try {
+                // Простая проверка - если мы можем получить характеристики камеры
+                val camera2Info = androidx.camera.camera2.interop.Camera2CameraInfo.from(cameraInfo)
+                val cameraId = camera2Info.cameraId
+                // Если мы дошли до этого места, камера доступна
+                Log.d(TAG, "[IRONCLAD] Camera $cameraId is still accessible")
+            } catch (e: Exception) {
+                Log.w(TAG, "[IRONCLAD] Failed to access camera info - camera may be taken!", e)
                 handleCameraTaken()
                 return
             }
@@ -878,38 +874,53 @@ class RecordingService : Service(), LifecycleOwner {
 
         // Ждем немного и пытаемся восстановить доступ
         Handler(Looper.getMainLooper()).postDelayed({
-            if (isCameraProtectionActive && state.value is State.Recording) {
-                Log.i(TAG, "[IRONCLAD] Attempting to reclaim camera after process kill")
+            // Проверяем, что мы все еще записываем и защита активна
+            if (!isCameraProtectionActive || state.value !is State.Recording) {
+                Log.d(TAG, "[IRONCLAD] Recording stopped or protection disabled, skipping reclaim")
+                return@postDelayed
+            }
 
-                // Пытаемся переинициализировать камеру
-                try {
-                    if (cameraProvider != null) {
-                        initUseCases()
+            Log.i(TAG, "[IRONCLAD] Attempting to reclaim camera after process kill")
+
+            // Пытаемся переинициализировать камеру
+            try {
+                if (cameraProvider != null) {
+                    initUseCases()
+                } else {
+                    initCamera()
+                }
+
+                // Если восстановление удалось - сбрасываем счетчик неудач
+                Handler(Looper.getMainLooper()).postDelayed({
+                    // Финальная проверка после восстановления
+                    if (!isCameraProtectionActive || state.value !is State.Recording) {
+                        Log.d(TAG, "[IRONCLAD] Recording stopped during reclaim, aborting")
+                        return@postDelayed
+                    }
+
+                    if (camera?.cameraInfo != null && videoCapture != null) {
+                        Log.i(TAG, "[IRONCLAD] Camera successfully reclaimed!")
+                        cameraProtectionFailures = 0
+                        Toast.makeText(this, "Camera access restored", Toast.LENGTH_SHORT).show()
                     } else {
-                        initCamera()
-                    }
-
-                    // Если восстановление удалось - сбрасываем счетчик неудач
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        if (camera?.cameraInfo != null && videoCapture?.attachedSurfaceResolution != null) {
-                            Log.i(TAG, "[IRONCLAD] Camera successfully reclaimed!")
-                            cameraProtectionFailures = 0
-                            Toast.makeText(this, "Camera access restored", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Log.w(TAG, "[IRONCLAD] Camera reclaim attempt failed")
-                            if (cameraProtectionFailures >= 5) {
-                                Log.e(TAG, "[IRONCLAD] Multiple reclaim attempts failed - stopping recording")
-                                Toast.makeText(this, "Camera lost - stopping recording", Toast.LENGTH_LONG).show()
-                                stopRecording()
-                            }
+                        Log.w(TAG, "[IRONCLAD] Camera reclaim attempt failed")
+                        if (cameraProtectionFailures >= 5) {
+                            Log.e(TAG, "[IRONCLAD] Multiple reclaim attempts failed - stopping recording")
+                            Toast.makeText(this, "Camera lost - stopping recording", Toast.LENGTH_LONG).show()
+                            // Останавливаем защиту перед остановкой записи, чтобы избежать рекурсии
+                            stopCameraProtection()
+                            stopRecording()
                         }
-                    }, 2000)
-
-                } catch (e: Exception) {
-                    Log.e(TAG, "[IRONCLAD] Failed to reclaim camera", e)
-                    if (cameraProtectionFailures >= 5) {
-                        stopRecording()
                     }
+                }, 2000)
+
+            } catch (e: Exception) {
+                Log.e(TAG, "[IRONCLAD] Failed to reclaim camera", e)
+                if (cameraProtectionFailures >= 5) {
+                    Log.e(TAG, "[IRONCLAD] Critical failure - stopping recording")
+                    // Останавливаем защиту перед остановкой записи, чтобы избежать рекурсии
+                    stopCameraProtection()
+                    stopRecording()
                 }
             }
         }, 1500)
