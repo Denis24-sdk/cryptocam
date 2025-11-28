@@ -49,7 +49,7 @@ import java.util.*
 @ExperimentalCamera2Interop
 class RecordingService : Service(), LifecycleOwner {
     private val TAG = javaClass.simpleName
-    private val HEVC_BITRATE_REDUCTION_PERCENT = 40 // на сколько процентов меньше битрейта у HEVC относительно AVC
+    private val HEVC_BITRATE_REDUCTION_PERCENT = 40
     private val sharedPreferences by lazy { PreferenceManager.getDefaultSharedPreferences(this) }
     private val binder = RecordingServiceBinder()
     private var isBound = false
@@ -77,6 +77,15 @@ class RecordingService : Service(), LifecycleOwner {
     private var pendingStartIntent: Intent? = null
     private var currentParams: RecordingParams? = null
 
+    // Упрощенное решение для восстановления камеры
+    private var isCameraRecoveryInProgress = false
+    private val cameraRecoveryHandler = Handler(Looper.getMainLooper())
+    private var cameraRecoveryAttempts = 0
+    private val MAX_CAMERA_RECOVERY_ATTEMPTS = 3
+    private var wasRecordingBeforeInterruption = false
+    private var lastCameraCheckTime = 0L
+    private val CAMERA_CHECK_INTERVAL = 2000L // Проверка каждые 2 секунды
+
     @SuppressLint("MissingPermission")
     private fun vibrateOnStart() {
         if (!sharedPreferences.getBoolean(SettingsFragment.PREF_VIBRATE_ON_START, true)) return
@@ -102,22 +111,87 @@ class RecordingService : Service(), LifecycleOwner {
         } else { @Suppress("DEPRECATION") vibrator.vibrate(50) }
     }
 
+    // Упрощенный мониторинг состояния камеры
+    private fun setupSimpleCameraMonitoring() {
+        val cameraCheckHandler = Handler(Looper.getMainLooper())
+        val cameraCheckRunnable = object : Runnable {
+            override fun run() {
+                checkCameraAvailability()
+                cameraCheckHandler.postDelayed(this, 1000) // Проверяем каждую секунду
+            }
+        }
+
+        cameraCheckHandler.postDelayed(cameraCheckRunnable, 1000)
+    }
+
+    private fun checkCameraAvailability() {
+        if (state.value is State.Recording) {
+            // Проверяем, активна ли еще запись видео
+            if (!isVideoStreamActive()) {
+                Log.w(TAG, "Video stream interrupted, attempting to restore...")
+                restoreVideoStream()
+            }
+        }
+    }
+
+    private fun isVideoStreamActive(): Boolean {
+        // Простая проверка - если прошло больше 2 секунд без обновления времени записи,
+        // считаем что видео поток не активен
+        return System.currentTimeMillis() - lastCameraCheckTime < 2000
+    }
+
+    @SuppressLint("RestrictedApi")
+    private fun restoreVideoStream() {
+        if (isCameraRecoveryInProgress) return
+
+        Log.d(TAG, "Attempting to restore video stream...")
+        isCameraRecoveryInProgress = true
+
+        try {
+            // Не освобождаем камеру полностью, просто переинициализируем VideoCapture
+            videoCapture?.let { vc ->
+                cameraProvider?.unbind(vc)
+            }
+
+            // Создаем новый VideoCapture с теми же параметрами
+            reinitializeVideoCapture()
+
+            // Подключаем к существующему RecordingManager
+            recordingManager?.replaceVideoCapture(videoCapture!!)
+
+            Log.d(TAG, "Video stream restored successfully")
+            isCameraRecoveryInProgress = false
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to restore video stream: ${e.message}")
+            isCameraRecoveryInProgress = false
+            // Если не получилось, пробуем полное восстановление
+            scheduleFullRecovery()
+        }
+    }
+
+    private fun scheduleFullRecovery() {
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (state.value is State.Recording) {
+                performFullCameraRecovery()
+            }
+        }, 2000)
+    }
+
     private fun buildOrientationEventListener(): OrientationEventListener {
         return object : OrientationEventListener(this, SensorManager.SENSOR_DELAY_NORMAL) {
             override fun onOrientationChanged(orientation: Int) {
                 val newSurfaceRotation = when (orientation) {
-                    in 45..135 -> Surface.ROTATION_270  // Landscape right
-                    in 135..225 -> Surface.ROTATION_180 // Portrait upside down
-                    in 225..315 -> Surface.ROTATION_90  // Landscape left
-                    else -> Surface.ROTATION_0          // Portrait
+                    in 45..135 -> Surface.ROTATION_270
+                    in 135..225 -> Surface.ROTATION_180
+                    in 225..315 -> Surface.ROTATION_90
+                    else -> Surface.ROTATION_0
                 }
 
-                // Обновляем только если rotation действительно изменился
                 if (newSurfaceRotation != surfaceRotation) {
                     surfaceRotation = newSurfaceRotation
                     Log.d(TAG, "Orientation changed: $orientation -> Surface.ROTATION_$surfaceRotation")
 
-                    // Переинициализируем запись только если не записываем и use cases уже инициализированы
                     if (state.value !is State.Recording && state.value is State.ReadyToRecord) {
                         Log.d(TAG, "Reinitializing recording with new orientation")
                         initRecording()
@@ -127,12 +201,160 @@ class RecordingService : Service(), LifecycleOwner {
         }
     }
 
+    // Упрощенный мониторинг состояния камеры через периодическую проверку
+    private fun startCameraHealthMonitoring() {
+        cameraRecoveryHandler.postDelayed(cameraHealthRunnable, CAMERA_CHECK_INTERVAL)
+    }
+
+    private fun stopCameraHealthMonitoring() {
+        cameraRecoveryHandler.removeCallbacks(cameraHealthRunnable)
+    }
+
+    private val cameraHealthRunnable = object : Runnable {
+        override fun run() {
+            checkCameraHealth()
+            cameraRecoveryHandler.postDelayed(this, CAMERA_CHECK_INTERVAL)
+        }
+    }
+
+    private fun checkCameraHealth() {
+        if (state.value !is State.Recording || isCameraRecoveryInProgress) return
+
+        val currentTime = System.currentTimeMillis()
+
+        // Проверяем, не "зависла" ли камера
+        if (currentTime - lastCameraCheckTime > 5000) { // 5 секунд без обновлений
+            Log.w(TAG, "Camera appears to be stuck, attempting recovery")
+            handleCameraFailure()
+        }
+
+        lastCameraCheckTime = currentTime
+    }
+
+    // Обработка сбоя камеры
+    private fun handleCameraFailure() {
+        if (isCameraRecoveryInProgress) return
+
+        Log.w(TAG, "Camera failure detected, initiating recovery")
+        wasRecordingBeforeInterruption = (state.value is State.Recording)
+        isCameraRecoveryInProgress = true
+        cameraRecoveryAttempts = 0
+
+        performCameraRecovery()
+    }
+
+    // Восстановление камеры
+    private fun performCameraRecovery() {
+        if (cameraRecoveryAttempts >= MAX_CAMERA_RECOVERY_ATTEMPTS) {
+            Log.e(TAG, "Max camera recovery attempts reached")
+            isCameraRecoveryInProgress = false
+            wasRecordingBeforeInterruption = false
+            return
+        }
+
+        cameraRecoveryAttempts++
+
+        try {
+            Log.d(TAG, "Performing camera recovery (attempt $cameraRecoveryAttempts)")
+
+            // Полная переинициализация камеры
+            cleanupCameraResources()
+            reinitializeCamera { success ->
+                if (success) {
+                    Log.d(TAG, "Camera recovery successful")
+                    isCameraRecoveryInProgress = false
+
+                    // Если была активна запись, перезапускаем ее
+                    if (wasRecordingBeforeInterruption) {
+                        wasRecordingBeforeInterruption = false
+                        Log.d(TAG, "Restarting recording after camera recovery")
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            startRecording()
+                        }, 1000)
+                    }
+                } else {
+                    Log.w(TAG, "Camera recovery failed, retrying...")
+                    // Повторная попытка с экспоненциальной задержкой
+                    val delayMs = 2000L * cameraRecoveryAttempts
+                    cameraRecoveryHandler.postDelayed({
+                        performCameraRecovery()
+                    }, delayMs)
+                }
+            }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error during camera recovery", e)
+            isCameraRecoveryInProgress = false
+            wasRecordingBeforeInterruption = false
+        }
+    }
+
+    // Переинициализация камеры
+    private fun reinitializeCamera(onComplete: (Boolean) -> Unit) {
+        try {
+            ProcessCameraProvider.getInstance(this).addListener({
+                try {
+                    cameraProvider = ProcessCameraProvider.getInstance(this).get()
+                    initUseCases()
+                    Log.d(TAG, "Camera reinitialized successfully")
+                    onComplete(true)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to reinitialize camera", e)
+                    onComplete(false)
+                }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (e: Exception) {
+            Log.e(TAG, "Error initiating camera reinitialization", e)
+            onComplete(false)
+        }
+    }
+
+    // Очистка ресурсов камеры
+    private fun cleanupCameraResources() {
+        Log.d(TAG, "Cleaning up camera resources")
+
+        // Останавливаем запись если активна
+        if (state.value is State.Recording) {
+            recordingManager?.recordButtonClicked()
+            updateRecordingStateHandler.removeCallbacks(updateRecordingStateRunnable)
+
+            // Обновляем состояние
+            val currentState = state.value as State.Recording
+            _state.value = State.ReadyToRecord(currentState.resolution, currentState.surfaceRotation, currentState.selectedCamera, currentState.flashOn)
+        }
+
+        // Освобождаем use cases
+        videoCapture?.let { vc ->
+            cameraProvider?.unbind(vc)
+        }
+        videoCapture = null
+        camera = null
+    }
+
+    // Расчет битрейта
+    private fun calculateBitrate(resolution: Size, codec: String): Int {
+        val rawBitRate = when {
+            resolution.width >= 3840 -> 60_000_000
+            resolution.width >= 2560 -> 40_000_000
+            resolution.width >= 1920 -> 25_000_000
+            else -> 15_000_000
+        }
+
+        return if (codec == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+            (rawBitRate * (1.0 - HEVC_BITRATE_REDUCTION_PERCENT / 100.0)).toInt()
+        } else {
+            rawBitRate
+        }
+    }
+
+
+
+
     override fun onCreate() {
         super.onCreate()
         lifecycleRegistry.currentState = Lifecycle.State.CREATED
         resolution = getVideoResolutionFromPrefs()
 
-        // Запускаем отслеживание ориентации
         if (orientationEventListener.canDetectOrientation()) {
             orientationEventListener.enable()
             Log.d(TAG, "Orientation listener enabled")
@@ -145,8 +367,16 @@ class RecordingService : Service(), LifecycleOwner {
     }
 
     override fun onDestroy() {
+        // Очищаем все обработчики
         updateRecordingStateHandler.removeCallbacksAndMessages(null)
+        cameraRecoveryHandler.removeCallbacksAndMessages(null)
+        stopCameraHealthMonitoring()
         orientationEventListener.disable()
+
+        // Очищаем ресурсы камеры
+        cleanupCameraResources()
+        cameraProvider?.unbindAll()
+
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         (applicationContext as App).recordingService = null
         super.onDestroy()
@@ -156,13 +386,13 @@ class RecordingService : Service(), LifecycleOwner {
         if (intent?.action == null) return START_NOT_STICKY
 
         when (intent.action) {
-            ApiConstants.ACTION_START -> handleStartCommand(intent); ApiConstants.ACTION_STOP -> handleStopCommand()
+            ApiConstants.ACTION_START -> handleStartCommand(intent)
+            ApiConstants.ACTION_STOP -> handleStopCommand()
         }
         return START_REDELIVER_INTENT
     }
 
     private fun handleStartCommand(intent: Intent) {
-
         foreground()
 
         if (state.value is State.Recording) {
@@ -191,14 +421,11 @@ class RecordingService : Service(), LifecycleOwner {
             "HD" -> Size(1280, 720); "FHD" -> Size(1920, 1080); "2K" -> Size(2560, 1440); "4K" -> Size(3840, 2160); else -> Size(1920, 1080)
         }
 
-
         if (resolution.width >= 2560) {
-            // Отключаем OIS для высоких разрешений
             if (oisEnabled) {
                 oisEnabled = false
                 Log.d(TAG, "OIS disabled for high resolution: ${resolution}")
             }
-            // Для NIGHT режима с 4K используем специальную камеру если настроена
             if (mode == ApiConstants.MODE_NIGHT && resolution.width >= 3840) {
                 Log.d(TAG, "4K NIGHT mode: Using configured camera for 4K support")
             }
@@ -208,10 +435,173 @@ class RecordingService : Service(), LifecycleOwner {
         if (cameraProvider == null) initCamera() else initUseCases()
     }
 
+
+    // Добавьте эти методы в класс RecordingService:
+
+    @SuppressLint("RestrictedApi")
+    private fun reinitializeVideoCapture() {
+        val params = currentParams ?: return
+        val localCameraProvider = cameraProvider ?: return
+
+        Log.d(TAG, "Reinitializing video capture")
+
+        val portraitResolution = if (params.resolution.width > params.resolution.height) {
+            Size(params.resolution.height, params.resolution.width)
+        } else {
+            params.resolution
+        }
+
+        val targetCodec = if (params.codec.equals(ApiConstants.CODEC_HEVC, true) && isHevcSupported()) {
+            MediaFormat.MIMETYPE_VIDEO_HEVC
+        } else {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+
+        val rawBitRate = calculateBitrate(params.resolution, targetCodec)
+        val adjustedBitRate = if (targetCodec == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+            (rawBitRate * (1.0 - HEVC_BITRATE_REDUCTION_PERCENT / 100.0)).toInt()
+        } else {
+            rawBitRate
+        }
+
+        val builder = VideoStreamCapture.Builder()
+            .setVideoFrameRate(params.fps)
+            .setCameraSelector(cameraSelector)
+            .setTargetResolution(portraitResolution)
+            .setBitRate(adjustedBitRate)
+            .setTargetRotation(Surface.ROTATION_0)
+            .setIFrameInterval(1)
+            .setVideoCodec(targetCodec)
+            .setAudioBitRate(256000)
+            .setAudioSampleRate(48000)
+            .setAudioChannelCount(2)
+
+        val extender = Camera2Interop.Extender(builder)
+
+        val fpsRange = when {
+            params.mode == ApiConstants.MODE_DAY -> Range(50, 60)
+            params.mode == ApiConstants.MODE_NIGHT -> Range(24, 30)
+            else -> Range(24, 30)
+        }
+
+        if (params.resolution.width >= 2560 && params.mode == ApiConstants.MODE_NIGHT) {
+            extender.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, 0)
+            extender.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, 0)
+            extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        } else {
+            extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        }
+
+        extender.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, if (params.isOisEnabled) 1 else 0)
+        extender.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, if (params.isEisEnabled) 1 else 0)
+        extender.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        extender.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+
+        videoCapture = builder.build()
+        camera = localCameraProvider.bindToLifecycle(this, cameraSelector, videoCapture!!)
+
+        // Восстанавливаем настройки
+        camera?.cameraControl?.enableTorch(state.value.flashOn)
+
+        Log.d(TAG, "Video capture reinitialized successfully")
+    }
+
+    private fun performFullCameraRecovery() {
+        Log.w(TAG, "Performing full camera recovery")
+
+        try {
+            // Временно приостанавливаем запись (но не останавливаем!)
+            // Для этого нам нужно будет остановить текущую запись и начать новую
+            val wasRecording = state.value is State.Recording
+
+            if (wasRecording) {
+                // Останавливаем запись
+                recordingManager?.recordButtonClicked()
+                updateRecordingStateHandler.removeCallbacks(updateRecordingStateRunnable)
+            }
+
+            // Полная переинициализация камеры
+            cleanupCameraResources()
+
+            // Переинициализация камеры
+            reinitializeCamera { success ->
+                if (success) {
+                    Log.d(TAG, "Full camera recovery completed successfully")
+
+                    // Если была активна запись, перезапускаем ее
+                    if (wasRecording) {
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            startRecording()
+                        }, 1000)
+                    }
+                } else {
+                    Log.e(TAG, "Full camera recovery failed")
+                }
+            }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error during full camera recovery", e)
+        }
+    }
+
+    private fun reinitializeCamera(onComplete: (Boolean) -> Unit) {
+        try {
+            ProcessCameraProvider.getInstance(this).addListener({
+                try {
+                    cameraProvider = ProcessCameraProvider.getInstance(this).get()
+                    initUseCases()
+                    Log.d(TAG, "Camera reinitialized successfully")
+                    onComplete(true)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to reinitialize camera", e)
+                    onComplete(false)
+                }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (e: Exception) {
+            Log.e(TAG, "Error initiating camera reinitialization", e)
+            onComplete(false)
+        }
+    }
+
+    private fun cleanupCameraResources() {
+        Log.d(TAG, "Cleaning up camera resources")
+
+        // Освобождаем use cases
+        videoCapture?.let { vc ->
+            cameraProvider?.unbind(vc)
+        }
+        videoCapture = null
+        camera = null
+    }
+
+    // Временная заглушка для replaceVideoCapture - поскольку мы не можем изменить RecordingManager,
+// мы просто пересоздадим его с новым videoCapture
+    private fun replaceVideoCapture(newVideoCapture: VideoStreamCapture) {
+        Log.d(TAG, "Replacing video capture - recreating RecordingManager")
+
+        // Останавливаем текущую запись если активна
+        val wasRecording = state.value is State.Recording
+        if (wasRecording) {
+            recordingManager?.recordButtonClicked()
+            updateRecordingStateHandler.removeCallbacks(updateRecordingStateRunnable)
+        }
+
+        // Пересоздаем RecordingManager с новым videoCapture
+        videoCapture = newVideoCapture
+        initRecording()
+
+        // Если была активна запись, перезапускаем ее
+        if (wasRecording) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                startRecording()
+            }, 500)
+        }
+    }
+
+
     private fun isHevcSupported(): Boolean {
         try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            // Ищем любой энкодер, который поддерживает HEVC
             for (info in list.codecInfos) {
                 if (!info.isEncoder) continue
                 try {
@@ -246,6 +636,7 @@ class RecordingService : Service(), LifecycleOwner {
         if (state.value is State.ReadyToRecord) {
             recordingManager?.recordButtonClicked()
             updateRecordingStateHandler.post(updateRecordingStateRunnable)
+            lastCameraCheckTime = System.currentTimeMillis()
             val currentState = state.value as State.ReadyToRecord
             _state.value = State.Recording(currentState.resolution, currentState.surfaceRotation, Duration.ZERO, currentState.selectedCamera, currentState.flashOn)
         }
@@ -255,6 +646,7 @@ class RecordingService : Service(), LifecycleOwner {
         if (state.value is State.Recording) {
             recordingManager?.recordButtonClicked()
             updateRecordingStateHandler.removeCallbacks(updateRecordingStateRunnable)
+            stopCameraHealthMonitoring()
             vibrationCounter = 0
             val currentState = state.value as State.Recording
             _state.value = State.ReadyToRecord(currentState.resolution, currentState.surfaceRotation, currentState.selectedCamera, currentState.flashOn)
@@ -348,12 +740,7 @@ class RecordingService : Service(), LifecycleOwner {
 
         var targetCodec = if (userWantsHevc && hevcExists) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
 
-        val initialBitRate = when {
-            params.resolution.width >= 3840 -> 60_000_000
-            params.resolution.width >= 2560 -> 40_000_000
-            params.resolution.width >= 1920 -> 25_000_000
-            else -> 15_000_000
-        }
+        val initialBitRate = calculateBitrate(params.resolution, targetCodec)
 
         Log.d(TAG, "Attempting init with codec: $targetCodec (UserWants=$userWantsHevc, Hardware=$hevcExists)")
 
@@ -363,15 +750,13 @@ class RecordingService : Service(), LifecycleOwner {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to setup video capture with codec $targetCodec", e)
 
-            // Проверяем, связана ли ошибка с занятой камерой
             val isCameraBusy = e.message?.contains("camera", ignoreCase = true) == true ||
-                              e.message?.contains("busy", ignoreCase = true) == true ||
-                              e.cause?.message?.contains("camera", ignoreCase = true) == true
+                    e.message?.contains("busy", ignoreCase = true) == true ||
+                    e.cause?.message?.contains("camera", ignoreCase = true) == true
 
             if (isCameraBusy && !isDeviceRooted()) {
                 Log.w(TAG, "Camera appears to be busy by another app. Showing user message.")
                 Toast.makeText(this, "Camera is in use by another app. Please close other camera apps and try again.", Toast.LENGTH_LONG).show()
-                // Повторяем попытку через 3 секунды
                 Handler(Looper.getMainLooper()).postDelayed({
                     if (currentParams != null) {
                         Log.d(TAG, "Retrying camera initialization after camera busy error")
@@ -384,7 +769,7 @@ class RecordingService : Service(), LifecycleOwner {
             if (targetCodec == MediaFormat.MIMETYPE_VIDEO_HEVC) {
                 Log.w(TAG, "Fallback: Trying AVC because HEVC failed.")
                 try {
-                    setupVideoCapture(localCameraProvider, MediaFormat.MIMETYPE_VIDEO_AVC, initialBitRate)
+                    setupVideoCapture(localCameraProvider, MediaFormat.MIMETYPE_VIDEO_AVC, calculateBitrate(params.resolution, MediaFormat.MIMETYPE_VIDEO_AVC))
                 } catch (retryE: Exception) {
                     Log.e(TAG, "Fatal: Failed to setup video capture even with AVC", retryE)
                     if (!isDeviceRooted()) {
@@ -405,8 +790,6 @@ class RecordingService : Service(), LifecycleOwner {
             params.resolution
         }
 
-
-        //  БИТРЕЙТ НАСТРОЙКИ
         val adjustedBitRate = if (codec == MediaFormat.MIMETYPE_VIDEO_HEVC) (rawBitRate * (1.0 - HEVC_BITRATE_REDUCTION_PERCENT / 100.0)).toInt() else rawBitRate
 
         Log.d(TAG, "Setup VideoCapture. Codec=$codec, RawBitrate=$rawBitRate, AdjustedBitrate=$adjustedBitRate")
@@ -419,7 +802,6 @@ class RecordingService : Service(), LifecycleOwner {
             .setTargetRotation(Surface.ROTATION_0)
             .setIFrameInterval(1)
             .setVideoCodec(codec)
-            //  АУДИО ДЛЯ WINDOWS
             .setAudioBitRate(256000)
             .setAudioSampleRate(48000)
             .setAudioChannelCount(2)
@@ -458,10 +840,10 @@ class RecordingService : Service(), LifecycleOwner {
 
         val isBadAspectRatio = ratio < 1.5
 
-        // ПРОВЕРКА РАЗРЕШЕНИЯ: если запрошено 4K/2K но камера не поддерживает такое разрешение, fallback на FHD
+        // ПРОВЕРКА РАЗРЕШЕНИЯ
         val requestedMaxDim = Math.max(params.resolution.width, params.resolution.height)
         val actualMaxDim = Math.max(actualRes?.width ?: 0, actualRes?.height ?: 0)
-        val isLowResolution = (requestedMaxDim >= 2560 && actualMaxDim < requestedMaxDim) // 4K/2K requested but camera doesn't support exact resolution
+        val isLowResolution = (requestedMaxDim >= 2560 && actualMaxDim < requestedMaxDim)
 
         var finalResolution = params.resolution
         var newRawBitRate = rawBitRate
@@ -472,31 +854,19 @@ class RecordingService : Service(), LifecycleOwner {
             }
             if (isLowResolution) {
                 Log.w(TAG, "Low resolution fallback! Requested ${params.resolution} but got $actualRes. Falling back to FHD.")
-                finalResolution = Size(1920, 1080) // Fallback to FullHD
+                finalResolution = Size(1920, 1080)
             }
 
             val minDim = Math.min(finalResolution.width, finalResolution.height)
             val maxDim = Math.max(finalResolution.width, finalResolution.height)
             finalResolution = Size(minDim, maxDim)
 
-            newRawBitRate = when {
-                maxDim >= 3840 -> 60_000_000
-                maxDim >= 2560 -> 40_000_000
-                maxDim >= 1920 -> 25_000_000
-                else -> 15_000_000
-            }
+            newRawBitRate = calculateBitrate(finalResolution, codec)
         } else {
-            newRawBitRate = when {
-                actualRes?.width ?: 0 >= 3840 -> 60_000_000
-                actualRes?.width ?: 0 >= 2560 -> 40_000_000
-                actualRes?.width ?: 0 >= 1920 -> 25_000_000
-                else -> 15_000_000
-            }
+            newRawBitRate = calculateBitrate(Size(actualRes?.width ?: 1920, actualRes?.height ?: 1080), codec)
         }
 
-
         val finalAdjustedBitRate = if (codec == MediaFormat.MIMETYPE_VIDEO_HEVC) (newRawBitRate * (1.0 - HEVC_BITRATE_REDUCTION_PERCENT / 100.0)).toInt() else newRawBitRate
-
 
         if ((finalAdjustedBitRate != adjustedBitRate || isBadAspectRatio || isLowResolution) && actualRes != null) {
             Log.d(TAG, "Rebinding needed. NewBitrate=$finalAdjustedBitRate (Raw=$newRawBitRate), NewRes=$finalResolution, SurfaceRotation=$surfaceRotation")
@@ -571,8 +941,6 @@ class RecordingService : Service(), LifecycleOwner {
             }
         }
 
-
-        // Если папка не выбрана, недоступна или нет ключей шифрования
         if (!isOutputDirectoryOk || videoCapture == null) {
             Log.e(TAG, "Pre-recording check failed. isOutputDirectoryOk=$isOutputDirectoryOk, videoCapture==null is ${videoCapture == null}")
 
@@ -593,7 +961,6 @@ class RecordingService : Service(), LifecycleOwner {
             return
         }
 
-
         val outputDirPath = outputLocationStr?.toUri()?.path ?: return
         if (!checkStorageSpaceBeforeRecording(outputDirPath)) {
             Log.e(TAG, "Insufficient storage space for recording")
@@ -604,7 +971,6 @@ class RecordingService : Service(), LifecycleOwner {
 
         val actualRes = videoCapture!!.attachedSurfaceResolution ?: return
         val codecName = currentParams?.codec ?: ApiConstants.CODEC_AVC
-
 
         val rotationValue = 0
 
@@ -623,7 +989,8 @@ class RecordingService : Service(), LifecycleOwner {
         val outputFileManager = outputLocationStr?.let { OutputFileManager(it.toUri(), recipients, contentResolver, sharedPreferences, this) }
 
         recordingManager = outputFileManager?.let {
-            RecordingManager(videoCapture!!, videoInfo, audioInfo, ContextCompat.getMainExecutor(this), lifecycleScope,
+            RecordingManager(
+                videoCapture!!, videoInfo, audioInfo, ContextCompat.getMainExecutor(this), lifecycleScope,
                 it,
                 recordingStoppedCallback = {
                     isStopping = false
@@ -659,6 +1026,7 @@ class RecordingService : Service(), LifecycleOwner {
                 if (state.value is State.NotReadyToRecord) {
                     val currentState = state.value as State.NotReadyToRecord
                     _state.value = State.ReadyToRecord(resolution, surfaceRotation, currentState.selectedCamera, currentState.flashOn)
+                    setupSimpleCameraMonitoring()
                     if (startRecordingAction) {
                         startRecordingAction = false
                         delay(400)
@@ -676,13 +1044,13 @@ class RecordingService : Service(), LifecycleOwner {
             val recManager = recordingManager ?: return
             if (state.value is State.Recording) {
                 _state.value = (state.value as State.Recording).copy(recordingTime = recManager.recordingTime)
+                lastCameraCheckTime = System.currentTimeMillis() // Обновляем время последней проверки
                 vibrationCounter++
                 if (vibrationCounter >= 25) {
                     vibrateWhileRecording()
                     vibrationCounter = 0
                 }
 
-                
                 val outputLocationStr = sharedPreferences.getString(SettingsFragment.PREF_OUTPUT_DIRECTORY, null)
                 val outputDirPath = outputLocationStr?.toUri()?.path
                 if (outputDirPath != null && !checkStorageSpaceDuringRecording(outputDirPath)) {
@@ -697,20 +1065,6 @@ class RecordingService : Service(), LifecycleOwner {
                     return
                 }
             }
-            /*
-            if (isInForeground) {
-            val d = recManager.recordingTime
-            val text = if (d.toHours() > 0) String.format(Locale.US, "%02d:%02d:%02d", d.toHours(), d.toMinutes() % 60, d.seconds % 60)
-            else String.format(Locale.US, "%02d:%02d", d.toMinutes() % 60, d.seconds % 60)
-            // проверка разрешений
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(this@RecordingService, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            } else {
-                notificationManager.notify(notificationId, notificationBuilder.setContentText(getString(R.string.notification_text, text)).build())
-            }
-        }
-        */
-
             updateRecordingStateHandler.postDelayed(this, 200)
         }
     }
@@ -747,7 +1101,7 @@ class RecordingService : Service(), LifecycleOwner {
         try {
             Log.d(TAG, "Killing camera processes with root")
             Runtime.getRuntime().exec("su -c 'killall -9 mediaserver camera_server camerahalserver'").waitFor()
-            Thread.sleep(1000) // Wait for processes to die
+            Thread.sleep(1000)
             Log.d(TAG, "Camera processes killed")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to kill camera processes", e)
@@ -757,13 +1111,9 @@ class RecordingService : Service(), LifecycleOwner {
     // Storage space management
     private fun getAvailableStorageBytes(path: String): Long {
         return try {
-            // For SAF URIs or any path that starts with /tree/, use external storage
-            // since we can't directly access the filesystem path for SAF directories
             val storagePath = if (path.startsWith("/tree/")) {
-                // Use external storage directory for SAF paths
                 android.os.Environment.getExternalStorageDirectory().absolutePath
             } else {
-                // Use the provided path for regular filesystem paths
                 path
             }
 
@@ -776,19 +1126,19 @@ class RecordingService : Service(), LifecycleOwner {
             bytesAvailable
         } catch (e: Exception) {
             Log.e(TAG, "Error checking storage space", e)
-            Long.MAX_VALUE // Assume plenty of space if can't check
+            Long.MAX_VALUE
         }
     }
 
     private fun checkStorageSpaceBeforeRecording(outputPath: String): Boolean {
         val availableBytes = getAvailableStorageBytes(outputPath)
-        val minRequiredBytes = 100L * 1024 * 1024 // 100 MB minimum
+        val minRequiredBytes = 100L * 1024 * 1024
         return availableBytes > minRequiredBytes
     }
 
     private fun checkStorageSpaceDuringRecording(outputPath: String): Boolean {
         val availableBytes = getAvailableStorageBytes(outputPath)
-        val criticalThreshold = 100L * 1024 * 1024 // 100 MB critical threshold
+        val criticalThreshold = 100L * 1024 * 1024
         return availableBytes > criticalThreshold
     }
 
@@ -810,8 +1160,8 @@ class RecordingService : Service(), LifecycleOwner {
 
     companion object {
         const val ACTION_TOGGLE_RECORDING = "CryptocamToggleRecording"
-        private const val MIN_STORAGE_BYTES = 100L * 1024 * 1024 // 100 MB
-        private const val CRITICAL_STORAGE_BYTES = 100L * 1024 * 1024 // 100 MB
+        private const val MIN_STORAGE_BYTES = 100L * 1024 * 1024
+        private const val CRITICAL_STORAGE_BYTES = 100L * 1024 * 1024
     }
     inner class RecordingServiceBinder : Binder() { val service: RecordingService get() = this@RecordingService }
     sealed class State(open val selectedCamera: SelectedCamera, open val flashOn: Boolean) {
