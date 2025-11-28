@@ -23,6 +23,7 @@ class RecordingManager(
     private val onRecordingStarted: () -> Unit = {},
     private val onRecordingStopped: () -> Unit = {},
     private val onLowMemoryStop: (() -> Unit) = {},
+    private val onVideoBufferReceived: ((ByteArray) -> Unit) = {},
 ) {
     private val TAG = javaClass.simpleName
     var state: State = State.NOT_RECORDING
@@ -90,7 +91,11 @@ class RecordingManager(
             }
 
             override fun videoBufferReady(data: ByteArray, presentationTimeUs: Long) {
-                encryptingHandler.post { videoFile?.writeVideoBuffer(data, presentationTimeUs) }
+                encryptingHandler.post {
+                    videoFile?.writeVideoBuffer(data, presentationTimeUs)
+                    // Notify about received video buffer for recapture failure detection
+                    onVideoBufferReceived(data)
+                }
             }
 
             override fun recordingStopped() {

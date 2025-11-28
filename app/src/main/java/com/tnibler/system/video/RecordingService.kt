@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.SensorManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CameraManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.*
@@ -76,6 +77,14 @@ class RecordingService : Service(), LifecycleOwner {
     @Volatile private var isStopping = false
     private var pendingStartIntent: Intent? = null
     private var currentParams: RecordingParams? = null
+    private val cameraManager by lazy { ContextCompat.getSystemService(this, CameraManager::class.java)!! }
+    private var cameraAvailabilityCallback: CameraManager.AvailabilityCallback? = null
+    private var isCameraAvailable = true
+    private var emptyFrameCounter = 0
+    private val EMPTY_FRAME_THRESHOLD = 10 // Show toast after 10 consecutive empty frames when camera is available
+    private var lastFrameHash: Int? = null
+    private var repeatedFrameCounter = 0
+    private val REPEATED_FRAME_THRESHOLD = 30 // Show toast after 30 consecutive repeated frames when camera is available
 
     @SuppressLint("MissingPermission")
     private fun vibrateOnStart() {
@@ -147,6 +156,7 @@ class RecordingService : Service(), LifecycleOwner {
     override fun onDestroy() {
         updateRecordingStateHandler.removeCallbacksAndMessages(null)
         orientationEventListener.disable()
+        stopCameraAvailabilityMonitoring() // Stop camera monitoring
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         (applicationContext as App).recordingService = null
         super.onDestroy()
@@ -641,14 +651,26 @@ class RecordingService : Service(), LifecycleOwner {
                         handleStartCommand(intent)
                     }
                 },
-                onRecordingStarted = { vibrateOnStart() },
-                onRecordingStopped = { vibrateOnStop() },
+                onRecordingStarted = {
+                    vibrateOnStart()
+                    // Start camera availability monitoring when recording starts
+                    startCameraAvailabilityMonitoring()
+                },
+                onRecordingStopped = {
+                    vibrateOnStop()
+                    // Stop camera availability monitoring when recording stops
+                    stopCameraAvailabilityMonitoring()
+                },
                 onLowMemoryStop = {
                     vibrateOnStop()
                     @Suppress("DEPRECATION")
                     stopForeground(true)
                     isInForeground = false
                     stopServiceAfterRecording = true
+                },
+                onVideoBufferReceived = { data ->
+                    // Check if video buffer is empty/black when camera is available
+                    checkVideoBufferForRecaptureFailure(data)
                 }
             )
         }
@@ -806,6 +828,98 @@ class RecordingService : Service(), LifecycleOwner {
             .build()
 
         notificationManager.notify(lowMemoryNotificationId, notification)
+    }
+
+    // Camera availability monitoring for recapture failure detection
+    private fun startCameraAvailabilityMonitoring() {
+        if (cameraAvailabilityCallback != null) return
+
+        cameraAvailabilityCallback = object : CameraManager.AvailabilityCallback() {
+            override fun onCameraAvailable(cameraId: String) {
+                super.onCameraAvailable(cameraId)
+                Log.d(TAG, "Camera $cameraId became available")
+                isCameraAvailable = true
+                emptyFrameCounter = 0 // Reset counter when camera becomes available
+            }
+
+            override fun onCameraUnavailable(cameraId: String) {
+                super.onCameraUnavailable(cameraId)
+                Log.d(TAG, "Camera $cameraId became unavailable")
+                isCameraAvailable = false
+                emptyFrameCounter = 0 // Reset counter when camera becomes unavailable
+            }
+        }
+
+        try {
+            cameraManager.registerAvailabilityCallback(cameraAvailabilityCallback!!, Handler(Looper.getMainLooper()))
+            Log.d(TAG, "Camera availability monitoring started")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to register camera availability callback", e)
+        }
+    }
+
+    private fun stopCameraAvailabilityMonitoring() {
+        cameraAvailabilityCallback?.let {
+            try {
+                cameraManager.unregisterAvailabilityCallback(it)
+                Log.d(TAG, "Camera availability monitoring stopped")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to unregister camera availability callback", e)
+            }
+        }
+        cameraAvailabilityCallback = null
+        isCameraAvailable = true // Reset to default
+        emptyFrameCounter = 0
+        repeatedFrameCounter = 0
+        lastFrameHash = null
+    }
+
+    private fun checkVideoBufferForRecaptureFailure(data: ByteArray) {
+        // Only check during recording and when camera is available
+        if (state.value !is State.Recording || !isCameraAvailable) {
+            emptyFrameCounter = 0
+            repeatedFrameCounter = 0
+            lastFrameHash = null
+            return
+        }
+
+        // Check if the buffer is mostly empty/black
+        val isEmptyFrame = data.isEmpty() || data.all { it == 0.toByte() }
+
+        if (isEmptyFrame) {
+            emptyFrameCounter++
+            Log.w(TAG, "Empty video frame detected ($emptyFrameCounter/$EMPTY_FRAME_THRESHOLD) while camera is available")
+            repeatedFrameCounter = 0 // Reset repeated frame counter
+            lastFrameHash = null
+        } else {
+            // Check for repeated frames (frozen video)
+            val currentHash = data.contentHashCode()
+            if (lastFrameHash != null && currentHash == lastFrameHash) {
+                repeatedFrameCounter++
+                Log.w(TAG, "Repeated video frame detected ($repeatedFrameCounter/$REPEATED_FRAME_THRESHOLD) while camera is available")
+            } else {
+                // New frame received
+                if (repeatedFrameCounter > 0 || emptyFrameCounter > 0) {
+                    Log.d(TAG, "New video frame received, resetting counters")
+                }
+                repeatedFrameCounter = 0
+                emptyFrameCounter = 0
+                lastFrameHash = currentHash
+            }
+        }
+
+        // Show toast if we've had too many consecutive empty or repeated frames while camera is available
+        if (emptyFrameCounter >= EMPTY_FRAME_THRESHOLD || repeatedFrameCounter >= REPEATED_FRAME_THRESHOLD) {
+            Log.e(TAG, "Camera recapture failure detected! Empty frames: $emptyFrameCounter, Repeated frames: $repeatedFrameCounter. Showing user notification.")
+            Toast.makeText(
+                this,
+                "Camera recording failed to resume after being released by another app. Please restart recording.",
+                Toast.LENGTH_LONG
+            ).show()
+            emptyFrameCounter = 0
+            repeatedFrameCounter = 0
+            lastFrameHash = null // Reset to avoid repeated toasts
+        }
     }
 
     companion object {
