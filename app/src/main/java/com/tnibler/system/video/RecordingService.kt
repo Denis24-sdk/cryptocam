@@ -23,6 +23,7 @@ import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.*
+import androidx.camera.core.CameraState
 import androidx.camera.core.ExperimentalCameraFilter
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationManagerCompat
@@ -76,6 +77,7 @@ class RecordingService : Service(), LifecycleOwner {
     @Volatile private var isStopping = false
     private var pendingStartIntent: Intent? = null
     private var currentParams: RecordingParams? = null
+    private var stoppedDueToCameraLoss = false
 
     @SuppressLint("MissingPermission")
     private fun vibrateOnStart() {
@@ -317,6 +319,7 @@ class RecordingService : Service(), LifecycleOwner {
 
     @SuppressLint("RestrictedApi")
     fun initUseCases() {
+        stoppedDueToCameraLoss = false
         val localCameraProvider = cameraProvider ?: return
         localCameraProvider.unbindAll()
         val params = currentParams ?: return
@@ -538,6 +541,44 @@ class RecordingService : Service(), LifecycleOwner {
 
         camera?.cameraControl?.enableTorch(state.value.flashOn)
         _state.value = State.NotReadyToRecord(true, state.value.selectedCamera, state.value.flashOn)
+
+        // Наблюдение за состоянием камеры для обработки потери камеры
+        camera?.cameraInfo?.cameraState?.observeForever { cameraState ->
+            Log.d(TAG, "Camera state changed: ${cameraState.type}")
+            when (cameraState.type) {
+                CameraState.Type.CLOSED -> {
+                    if (recordingManager?.state == RecordingManager.State.RECORDING) {
+                        Log.d(TAG, "Camera closed during recording, stopping recording")
+                        stopRecording()
+                        stoppedDueToCameraLoss = true
+                    }
+                }
+                CameraState.Type.OPEN -> {
+                    if (stoppedDueToCameraLoss && state.value is State.ReadyToRecord) {
+                        Log.d(TAG, "Camera reopened after loss, starting new recording")
+                        stoppedDueToCameraLoss = false
+                        startRecording()
+                    }
+                }
+                CameraState.Type.PENDING_OPEN -> {
+                    // Когда камера в состоянии ожидания открытия (занята другим приложением)
+                    if (recordingManager?.state == RecordingManager.State.RECORDING) {
+                        Log.d(TAG, "Camera pending open during recording, stopping recording")
+                        stopRecording()
+                        stoppedDueToCameraLoss = true
+                    }
+                }
+                else -> {
+                    if (cameraState.error != null) {
+                        Log.e(TAG, "Camera error: ${cameraState.error}")
+                        if (recordingManager?.state == RecordingManager.State.RECORDING) {
+                            stopRecording()
+                            stoppedDueToCameraLoss = true
+                        }
+                    }
+                }
+            }
+        }
 
         initRecording()
     }
